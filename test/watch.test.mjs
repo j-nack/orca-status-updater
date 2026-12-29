@@ -1,10 +1,10 @@
 // Port of test_watch.py: every case, same assertions, with fakes for Orca and the classifier.
 import { describe, test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DecisionLog, ReviewWatcher, Turn, digest, latestTurn, pyJson, runScan } from '../src/watch.mjs';
+import { DecisionLog, InstantMoves, ReviewWatcher, Turn, digest, latestTurn, pyJson, runScan, transcriptWorking } from '../src/watch.mjs';
 import { Orca, OrcaError } from '../src/orca.mjs';
 
 const copy = (object) => ({ ...object });
@@ -272,6 +272,127 @@ describe('ReviewWatcher', () => {
     orca.extraAgents = [chat];
     return chat;
   }
+
+  for (const startsDuringClassify of [false, true]) {
+    test(startsDuringClassify ? 'a chat starting mid-scan keeps the card in progress'
+      : 'a finished chat does not move a card while another is working', async () => {
+      const history = orca.history.bind(orca);
+      let busy = true;
+      orca.history = async (session) => {
+        if (session !== 'session-b') return history(session);
+        const entries = [{ role: 'user', text: 'Next task.' }];
+        return busy ? { state: 'working', entries }
+          : { state: 'done', entries: [...entries, { role: 'assistant', text: 'Done.' }] };
+      };
+      await watcher.scan();
+      if (startsDuringClassify) watcher.classify = () => { startOtherChat(); return 'pending_merge'; };
+      else startOtherChat();
+      finishFreshTurn();
+      await watcher.scan();
+      await watcher.scan();
+      assert.equal(orca.moves, 0);
+      assert.equal(orca.board.workspaceStatus, 'in-progress');
+      busy = false;
+      watcher.classify = () => 'no_action';
+      Object.assign(orca.extraAgents[0], { state: 'done', updatedAt: state.started_at + 300 });
+      await watcher.scan();
+      assert.equal(orca.board.workspaceStatus, 'in-review');
+    });
+  }
+
+  // Session B keeps working on its own transcript; session A's may end in a /compact.
+  function separateTranscripts() {
+    const history = orca.history.bind(orca);
+    const chat = { compact: false, busy: true };
+    orca.history = async (session) => {
+      if (session === 'session-b') {
+        const entries = [{ role: 'user', text: 'Next task.' }];
+        return chat.busy ? { state: 'working', entries }
+          : { state: 'done', entries: [...entries, { role: 'assistant', text: 'Done.' }] };
+      }
+      const result = await history(session);
+      return chat.compact ? { state: chat.compactState, entries: [...result.entries, { role: 'user', text: '/compact' }] } : result;
+    };
+    return chat;
+  }
+
+  async function finishOtherChat(chat) {
+    chat.busy = false;
+    watcher.classify = () => 'no_action';
+    Object.assign(orca.extraAgents[0], { state: 'done', updatedAt: state.started_at + 900 });
+    await watcher.scan();
+  }
+
+  for (const compactState of [null, 'working']) {
+    test(`a held chat keeps its review through a /compact (transcript state ${compactState})`, async () => {
+      const chat = separateTranscripts();
+      await watcher.scan();
+      startOtherChat();
+      finishFreshTurn();
+      await watcher.scan();
+      assert.deepEqual(state.held[orca.session.worktreeId], ['session-a']);
+      Object.assign(chat, { compact: true, compactState });
+      Object.assign(orca.session, { state: 'working', updatedAt: orca.session.updatedAt + 1 });
+      await watcher.scan();
+      assert.deepEqual(state.held[orca.session.worktreeId], ['session-a']);
+      Object.assign(orca.session, { state: 'done', updatedAt: orca.session.updatedAt + 1 });
+      chat.compactState = null;
+      await watcher.scan();
+      await finishOtherChat(chat);
+      assert.equal(orca.board.workspaceStatus, 'in-review');
+    });
+
+    test(`a compacting chat keeps its review when another chat's turn moves the card (transcript state ${compactState})`, async () => {
+      const chat = separateTranscripts();
+      await flagForReview();
+      Object.assign(chat, { compact: true, compactState });
+      Object.assign(orca.session, { state: 'working', updatedAt: orca.session.updatedAt + 1 });
+      startOtherChat();
+      assert.equal((await watcher.scan()).resumed, 1);
+      assert.equal(orca.board.workspaceStatus, 'in-progress');
+      Object.assign(orca.session, { state: 'done', updatedAt: orca.session.updatedAt + 1 });
+      chat.compactState = null;
+      await finishOtherChat(chat);
+      assert.equal(orca.board.workspaceStatus, 'in-review');
+    });
+  }
+
+  test('a held chat answered between checks and then compacted is not restored', async () => {
+    const chat = separateTranscripts();
+    await watcher.scan();
+    startOtherChat();
+    finishFreshTurn();
+    await watcher.scan();
+    watcher.classify = () => 'no_action';
+    Object.assign(chat, { compact: true, compactState: null });
+    orca.turn = new Turn('Merge it.', 'Merged.');
+    Object.assign(orca.session, { state: 'working', updatedAt: orca.session.updatedAt + 1, lastAssistantMessage: 'Merged.' });
+    await watcher.scan();
+    await finishOtherChat(chat);
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+  });
+
+  test('a saved decision survives the card moving to in progress', async () => {
+    await watcher.scan();
+    orca.board.workspaceStatus = 'todo';
+    finishFreshTurn();
+    orca.failWrite = true;
+    assert.equal((await watcher.scan()).errors, 1);
+    orca.failWrite = false;
+    orca.board.workspaceStatus = 'in-progress';
+    assert.equal((await watcher.scan()).promoted, 1);
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+    assert.equal(classified.length, 1);
+  });
+
+  test('a waiting chat still moves the card to review while another is working', async () => {
+    await watcher.scan();
+    startOtherChat();
+    orca.extraAgents.push({ ...orca.extraAgents[0], orcaSessionId: 'session-c', state: 'waiting' });
+    finishFreshTurn();
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+  });
 
   test('another chat working pulls the card out of review', async () => {
     await flagForReview();
@@ -728,6 +849,67 @@ describe('latestTurn', () => {
   });
 });
 
+// A /compact clean-up after a finished reply is not new work.
+describe('compaction', () => {
+  let orca;
+  let watcher;
+
+  beforeEach(async () => {
+    orca = new OrcaFixture();
+    const state = {};
+    watcher = new ReviewWatcher({ orca, classify: () => 'pending_merge', state });
+    await watcher.scan();
+    orca.session.updatedAt = state.started_at + 100;
+    orca.session.lastAssistantMessage = 'PR #17 is open and green.';
+    orca.turn = new Turn('Open another PR.', 'PR #17 is open and green.');
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+    const history = orca.history.bind(orca);
+    orca.history = async (session) => {
+      const result = await history(session);
+      return { ...result, entries: [...result.entries, { role: 'user', text: '/compact' }] };
+    };
+  });
+
+  for (const column of ['in-review', 'completed', 'todo']) {
+    test(`compaction leaves a card in ${column}`, async () => {
+      orca.board.workspaceStatus = column;
+      for (const agentState of ['working', 'done']) {
+        Object.assign(orca.session, { state: agentState, updatedAt: orca.session.updatedAt + 100 });
+        await watcher.scan();
+        assert.equal(orca.board.workspaceStatus, column, agentState);
+      }
+    });
+
+    test(`the instant move ignores a compaction on a card in ${column}`, async () => {
+      orca.board.workspaceStatus = column;
+      orca.session.state = 'working';
+      const instant = new InstantMoves({ orca, ownsReview: async () => true });
+      await instant.move(orca.session.worktreeId);
+      assert.equal(orca.board.workspaceStatus, column);
+      assert.equal(instant.from(orca.session.worktreeId), null);
+    });
+  }
+
+  test('the reply is still readable when Orca omits the state', () => {
+    const history = { entries: [
+      { role: 'user', text: 'Open a PR.' },
+      { role: 'assistant', text: 'Ready to merge.' },
+      { role: 'user', text: '/compact keep the plan' },
+    ] };
+    assert.deepEqual(latestTurn(history), new Turn('Open a PR.', 'Ready to merge.'));
+    assert.equal(transcriptWorking(history), false);
+  });
+
+  test('work after compaction still counts', () => {
+    const history = { state: 'working', entries: [
+      { role: 'user', text: '/compact' },
+      { role: 'assistant', kind: 'tool', name: 'Bash' },
+    ] };
+    assert.equal(transcriptWorking(history), true);
+  });
+});
+
 // The Instant In Progress logic moves a watcher-placed review card and queues the workspace.
 describe('instant resume', () => {
   let orca;
@@ -833,6 +1015,337 @@ describe('instant resume', () => {
     orca.transcriptState = 'done';
     assert.equal((await watcher.scan()).instant_reverted, 1);
     assert.equal(state.instant_retry, undefined);
+  });
+});
+
+// The worker's instant move and a check share one process, so either can run between the other's awaits.
+describe('instant move during a running check', () => {
+  let orca;
+  let state;
+  let instant;
+  let watcher;
+  let workspace;
+  const COMPACT = { role: 'user', text: '/compact' };
+
+  beforeEach(async () => {
+    orca = new OrcaFixture();
+    workspace = orca.session.worktreeId;
+    state = {};
+    instant = new InstantMoves({ orca, ownsReview: async (id) => Boolean(state.reviews?.[id]) });
+    watcher = new ReviewWatcher({
+      orca, classify: () => 'pending_merge', state,
+      takeInstantResumes: () => instant.take(), instantMoveFrom: (id) => instant.from(id),
+    });
+    await watcher.scan();
+    orca.session.updatedAt = state.started_at + 100;
+    orca.session.lastAssistantMessage = 'PR #17 is open and green.';
+    orca.turn = new Turn('Open another PR.', 'PR #17 is open and green.');
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+  });
+
+  // Orca reports the chat as working before the transcript shows that it was only a /compact.
+  async function moveBeforeCompactShows() {
+    const { state: agentState } = orca.session;
+    orca.session.state = 'working';
+    await instant.move(workspace);
+    orca.session.state = agentState;
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+    const history = orca.history.bind(orca);
+    orca.history = async (session) => {
+      const result = await history(session);
+      return { entries: [...result.entries, COMPACT] };
+    };
+  }
+
+  // Runs `move` in a check that has already taken the instant moves.
+  async function scanWithMove(move) {
+    const adopt = watcher.adoptInstantResumes;
+    watcher.adoptInstantResumes = async () => {
+      const results = await adopt.call(watcher);
+      await move();
+      return results;
+    };
+    const counts = await watcher.scan();
+    watcher.adoptInstantResumes = adopt;
+    return counts;
+  }
+
+  test('a move during a running check keeps the review until the next check', async () => {
+    await scanWithMove(moveBeforeCompactShows);
+    assert.deepEqual(state.reviews[workspace], ['session-a']);
+    assert.equal((await watcher.scan()).instant_reverted, 1);
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+    assert.deepEqual(state.reviews[workspace], ['session-a']);
+  });
+
+  test('a check that starts before the move lands leaves it for the next check', async () => {
+    const setStatus = orca.setStatus.bind(orca);
+    let land;
+    let started;
+    const reached = new Promise((resolve) => { started = resolve; });
+    orca.setStatus = async (...args) => {
+      started();
+      await new Promise((resolve) => { land = resolve; });
+      return setStatus(...args);
+    };
+    const moving = moveBeforeCompactShows();
+    await reached;
+    orca.session.state = 'done';
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+    orca.setStatus = setStatus;
+    land();
+    await moving;
+    assert.equal((await watcher.scan()).instant_reverted, 1);
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+    assert.deepEqual(state.reviews[workspace], ['session-a']);
+  });
+
+  test('a move that fails is not left pending', async () => {
+    orca.session.state = 'working';
+    orca.failWrite = true;
+    await assert.rejects(instant.move(workspace));
+    orca.failWrite = false;
+    orca.session.state = 'done';
+    await watcher.scan();
+    assert.equal(instant.from(workspace), null);
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+    assert.deepEqual(state.reviews[workspace], ['session-a']);
+  });
+
+  test('another chat inspected during the move does not drop the review', async () => {
+    orca.extraAgents = [{ ...orca.session, orcaSessionId: 'session-b', state: 'idle' }];
+    await scanWithMove(moveBeforeCompactShows);
+    assert.deepEqual(state.reviews[workspace], ['session-a']);
+  });
+
+  test('a real new prompt during a check is adopted by the next', async () => {
+    await scanWithMove(async () => {
+      Object.assign(orca.session, { state: 'working', updatedAt: orca.session.updatedAt + 1 });
+      orca.turn = new Turn('Merge it.', '');
+      await instant.move(workspace);
+    });
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+    assert.deepEqual(state.reviews, {});
+    assert.deepEqual(state.held ?? {}, {});
+  });
+
+  test('a new turn that starts and ends during the move answers its own review', async () => {
+    watcher.classify = () => 'no_action';
+    orca.session.updatedAt += 1;
+    orca.session.lastAssistantMessage = 'Merged.';
+    await scanWithMove(async () => {
+      orca.session.state = 'working';
+      await instant.move(workspace);
+      orca.session.state = 'done';
+      orca.turn = new Turn('Merge it.', 'Merged.');
+    });
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+    assert.deepEqual(state.reviews, {});
+  });
+
+  test('a running turn drops only its own review while the move is pending', async () => {
+    state.reviews[workspace] = ['session-a', 'session-b'];
+    Object.assign(orca.session, { state: 'working', updatedAt: orca.session.updatedAt + 1 });
+    orca.turn = new Turn('Merge it.', '');
+    await scanWithMove(() => instant.move(workspace));
+    assert.deepEqual(state.reviews[workspace], ['session-b']);
+  });
+
+  test('a reply read while the card is moved is read again, not lost', async () => {
+    const working = { ...orca.session, orcaSessionId: 'session-c', state: 'working' };
+    const history = orca.history.bind(orca);
+    orca.history = async (session) => (session === 'session-a'
+      ? { state: 'done', entries: [{ role: 'user', text: 'Open another PR.' },
+        { role: 'assistant', text: 'PR #17 is open and green.' }] } : history(session));
+    orca.extraAgents = [{ ...orca.session, orcaSessionId: 'session-b', updatedAt: orca.session.updatedAt + 1,
+      lastAssistantMessage: 'PR #18 is open.' }];
+    orca.turn = new Turn('Open the next PR.', 'PR #18 is open.');
+    watcher.classify = async () => {
+      if (!orca.extraAgents.some((row) => row.orcaSessionId === 'session-c')) {
+        orca.extraAgents.push(working);
+        await instant.move(workspace);
+      }
+      return 'pending_merge';
+    };
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+    await watcher.scan();
+    assert.deepEqual(state.held[workspace], ['session-a', 'session-b']);
+  });
+
+  test('one failed adoption does not lose the review', async () => {
+    await moveBeforeCompactShows();
+    const worktree = orca.worktree.bind(orca);
+    orca.worktree = async () => { orca.worktree = worktree; throw new OrcaError('orca_timeout'); };
+    await watcher.scan();
+    assert.deepEqual(state.reviews[workspace], ['session-a']);
+    assert.equal((await watcher.scan()).instant_reverted, 1);
+  });
+
+  test('a failed put-back is retried with its review', async () => {
+    await moveBeforeCompactShows();
+    orca.failWrite = true;
+    await watcher.scan();
+    orca.failWrite = false;
+    assert.equal((await watcher.scan()).instant_reverted, 1);
+    assert.equal(orca.board.workspaceStatus, 'in-review');
+    assert.deepEqual(state.reviews[workspace], ['session-a']);
+  });
+
+  test('a new prompt moves a review card before its transcript catches up', async () => {
+    orca.session.state = 'working';
+    orca.transcriptState = 'done';
+    await instant.move(workspace);
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+  });
+
+  test('a finished reply on a to do card is held when another chat starts during its reading', async () => {
+    orca.board.workspaceStatus = 'todo';
+    state.reviews = {};
+    const history = orca.history.bind(orca);
+    orca.history = async (session) => (session === 'session-b'
+      ? { state: 'working', entries: [{ role: 'user', text: 'Next task.' }] } : history(session));
+    Object.assign(orca.session, { updatedAt: orca.session.updatedAt + 1, lastAssistantMessage: 'PR #18 is open.' });
+    orca.turn = new Turn('Open the next PR.', 'PR #18 is open.');
+    watcher.classify = async () => {
+      if (!orca.extraAgents.length) {
+        orca.extraAgents = [{ ...orca.session, orcaSessionId: 'session-b', state: 'working' }];
+        await instant.move(workspace);
+      }
+      return 'pending_merge';
+    };
+    await watcher.scan();
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+    await watcher.scan();
+    assert.deepEqual(state.held[workspace], ['session-a']);
+    assert.equal(orca.board.workspaceStatus, 'in-progress');
+  });
+
+  test('a preview check leaves instant moves for the active one', async () => {
+    await moveBeforeCompactShows();
+    await new ReviewWatcher({ orca, classify: () => 'no_action', state: {}, apply: false,
+      takeInstantResumes: () => instant.take(), instantMoveFrom: (id) => instant.from(id) }).scan();
+    assert.equal(instant.from(workspace), 'in-review');
+    assert.equal((await watcher.scan()).instant_reverted, 1);
+  });
+
+  test('a saved decision is held when an instant move follows a failed read', async () => {
+    const history = orca.history.bind(orca);
+    orca.history = async (session) => (session === 'session-a' ? history(session)
+      : session === 'session-b' ? { state: 'done', entries: [{ role: 'user', text: 'Open the next PR.' },
+        { role: 'assistant', text: 'PR #18 is open.' }] }
+        : { state: 'working', entries: [{ role: 'user', text: 'Next task.' }] });
+    orca.extraAgents = [{ ...orca.session, orcaSessionId: 'session-b', updatedAt: orca.session.updatedAt + 1,
+      lastAssistantMessage: 'PR #18 is open.' }];
+    const worktree = orca.worktree.bind(orca);
+    let reads = 0;
+    orca.worktree = async (id) => {
+      reads += 1;
+      if (reads === 2) throw new OrcaError('orca_timeout');
+      return worktree(id);
+    };
+    assert.equal((await watcher.scan()).errors, 1);
+    assert.equal(state.agents['session-b'].pending, 'pending_merge');
+    orca.extraAgents.push({ ...orca.session, orcaSessionId: 'session-c', state: 'working' });
+    await instant.move(workspace);
+    await watcher.scan();
+    assert.deepEqual(state.held[workspace], ['session-a', 'session-b']);
+  });
+
+  describe('across a plugin restart', () => {
+    let dir;
+    let path;
+    const start = () => new InstantMoves({ orca, ownsReview: async () => true, path });
+    const check = (moves, extra = {}) => runScan({ dataDir: dir, orca, apply: true, instant: moves,
+      classifier: { classify: async () => 'no_action', modelName: 'fake' }, ...extra });
+
+    beforeEach(async () => {
+      dir = await mkdtemp(join(tmpdir(), 'nr-restart-'));
+      path = join(dir, 'instant-moves.json');
+      await writeFile(join(dir, 'state.json'), JSON.stringify(state));
+      instant = start();
+    });
+    afterEach(() => rm(dir, { recursive: true, force: true }));
+
+    test('a pending review survives', async () => {
+      await moveBeforeCompactShows();
+      assert.equal((await check(start())).instant_reverted, 1);
+      assert.equal(orca.board.workspaceStatus, 'in-review');
+      assert.deepEqual(JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')).reviews[workspace], ['session-a']);
+      assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {});
+    });
+
+    test('the move is on disk before the card moves', async () => {
+      const setStatus = orca.setStatus.bind(orca);
+      let saved;
+      orca.setStatus = async (...args) => { saved = JSON.parse(await readFile(path, 'utf8')); return setStatus(...args); };
+      await moveBeforeCompactShows();
+      assert.deepEqual(saved, { [workspace]: 'in-review' });
+    });
+
+    test('a check that stops half way hands its moves to the next one', async () => {
+      await moveBeforeCompactShows();
+      const history = orca.history;
+      orca.history = async () => { throw new TypeError('stopped'); };
+      await assert.rejects(check(instant), TypeError);
+      orca.history = history;
+      assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { [workspace]: 'in-review' });
+      assert.equal((await check(instant)).instant_reverted, 1);
+    });
+
+    test('a move made while a check runs is still on disk after it', async () => {
+      await check(instant, { orca: new Proxy(orca, { get(target, key) {
+          if (key === 'worktree') return async (id) => {
+            if (instant.from(workspace) === null) await moveBeforeCompactShows();
+            return target.worktree(id);
+          };
+          return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
+        } }) });
+      assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { [workspace]: 'in-review' });
+    });
+
+    test('a damaged file is ignored', async () => {
+      for (const content of ['{', '[]', 'null', '{"a": 1}']) {
+        await writeFile(path, content);
+        const moves = start();
+        await moves.load();
+        assert.deepEqual(moves.take(), []);
+      }
+    });
+
+    test('a move that cannot be recorded is left to the next check', async () => {
+      instant = new InstantMoves({ orca, ownsReview: async () => true, path: join(dir, 'state.json', 'x.json') });
+      orca.session.state = 'working';
+      await assert.rejects(instant.move(workspace));
+      assert.equal(orca.board.workspaceStatus, 'in-review');
+      assert.equal(instant.from(workspace), null);
+    });
+  });
+
+  test('runScan passes pending moves to the watcher', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nr-instant-'));
+    try {
+      await writeFile(join(dir, 'state.json'), JSON.stringify(state));
+      const options = { dataDir: dir, orca, classifier: { classify: async () => 'no_action', modelName: 'fake' }, apply: true };
+      let moved = false;
+      const take = instant.take.bind(instant);
+      instant.take = () => { moved = true; return take(); };
+      await runScan({ ...options, instant,
+        log: () => {} , orca: new Proxy(orca, { get(target, key) {
+          if (key === 'worktree') return async (id) => {
+            if (moved) { moved = false; await moveBeforeCompactShows(); }
+            return target.worktree(id);
+          };
+          return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
+        } }) });
+      assert.deepEqual(JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')).reviews[workspace], ['session-a']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

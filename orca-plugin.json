@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "status-updater",
   "name": "Status Updater",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "j-nack",
   "description": "Moves Work Board cards for you: to Needs Review when an agent's reply needs you, back to In Progress when work starts, and to Done when it is closed out. A small AI model runs on your Mac; nothing leaves it.",
   "license": "MIT",

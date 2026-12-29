@@ -46,6 +46,7 @@ The plugin's worker checks the board every 30 seconds while Orca is open, and ag
 | --- | --- |
 | `decisions.jsonl` | Each decision with the card name, session id and reason (`review_needed`, `reply_needed`, `pending_merge`, `closed_out`, `no_action`...). Rotates at 5 MB. |
 | `state.json` | Which turns it has already read, and which cards it put in Needs Review. |
+| `instant-moves.json` | Cards just moved to In Progress that the next check still has to confirm. |
 | `runtime/`, `model/` | llama.cpp and the model file. |
 
 Plugin logs: `orca plugin logs j-nack.status-updater`.
@@ -60,7 +61,7 @@ rm -rf ~/Library/Application\ Support/Orca\ Status\ Updater
 ## Develop
 
 ```sh
-node --test test/
+node --test test/*.test.mjs
 orca plugin validate .
 orca plugin dev watch .
 node scripts/evaluate.mjs --server <llama-server> --model <file.gguf>   # replays the labelled cases

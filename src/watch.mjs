@@ -76,9 +76,25 @@ export function digest(...values) {
 
 const text = (entry) => (entry.text || '').trim();
 
+// Index of a trailing /compact with no tool work after it, else -1. It tidies up a
+// finished conversation, so it is not new work.
+function compactionStart(rows) {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const entry = rows[index];
+    if (truthy(entry.tools) || entry.kind === 'tool') return -1;
+    if (entry.role === 'user') return /^\/compact(?:\s|$)/.test(text(entry)) ? index : -1;
+  }
+  return -1;
+}
+
 export function latestTurn(history, preview = '', { paneDone = false } = {}) {
-  const state = history.state ?? null;
-  const rows = history.entries || [];
+  let state = history.state ?? null;
+  let rows = history.entries || [];
+  const cut = compactionStart(rows);
+  if (cut !== -1) {
+    rows = rows.slice(0, cut);
+    state ??= 'done'; // Orca omits the state after a /compact.
+  }
   preview = (preview || '').trim();
   const needsConfirmation = state === null && paneDone && Boolean(preview);
   if (state !== 'done' && !needsConfirmation) return null;
@@ -119,6 +135,7 @@ function truthy(value) {
 }
 
 export function transcriptWorking(history) {
+  if (compactionStart(history.entries || []) !== -1) return false;
   const state = history.state ?? null;
   if (state !== null) return state === 'working';
   // Terminal adapters can omit state while a turn has newer prompts or tools.
@@ -222,7 +239,8 @@ async function moveIfExists(from, to) {
 // --- The watcher ---
 
 export class ReviewWatcher {
-  constructor({ orca, classify, state, save, apply = true, emit, audit, classifyPremarked, takeInstantResumes } = {}) {
+  constructor({ orca, classify, state, save, apply = true, emit, audit, classifyPremarked, takeInstantResumes,
+    instantMoveFrom } = {}) {
     this.orca = orca;
     // classify: a function (turn) => decision, or a classifier object with classify(turn).
     this.classify = classify;
@@ -234,6 +252,35 @@ export class ReviewWatcher {
     this.audit = audit || (() => {});
     // Returns the workspace ids the Instant In Progress logic moved out of review since the last scan.
     this.takeInstantResumes = takeInstantResumes || null;
+    // The column an instant move took the card from, while that move is under way or waits
+    // for the next scan to take it; null otherwise.
+    this.instantMoveFrom = instantMoveFrom || (() => null);
+  }
+
+  // The card may have left review by an instant move this scan has not adopted, not by hand:
+  // keep its review list for the scan that adopts it.
+  awaitingAdoption(workspace) {
+    return this.instantMoveFrom(workspace) === 'in-review' || (this.state.instant_retry || []).includes(workspace);
+  }
+
+  dropReview(workspace, session, lists = this.state.reviews) {
+    if (!lists?.[workspace]?.includes(session)) return;
+    lists[workspace] = lists[workspace].filter((owner) => owner !== session);
+    if (!lists[workspace].length) delete lists[workspace];
+  }
+
+  // True while this held chat's reply is still unanswered. A /compact changes the chat's state
+  // but not the reply.
+  async stillOwed(agent) {
+    const known = this.state.agents[agent.orcaSessionId] || {};
+    if (agent.state === 'done' && known.token === turnToken(agent)) return true;
+    if (agent.state !== 'done' && agent.state !== 'working') return false;
+    const history = await this.orca.history(agent.orcaSessionId);
+    if (transcriptWorking(history)) return false;
+    const compacting = compactionStart(history.entries || []) !== -1;
+    const turn = latestTurn(compacting ? { ...history, state: 'done' } : history, agent.lastAssistantMessage,
+      { paneDone: paneDoneOf(agent) });
+    return turn !== null && digest(turn.prompt, turn.reply) === known.turn;
   }
 
   async runClassifier(turn) {
@@ -334,6 +381,7 @@ export class ReviewWatcher {
   // A workspace whose adoption failed stays queued in state.instant_retry for the next scan,
   // as the Python watcher left its note file in place.
   async adoptInstantResumes() {
+    if (!this.apply) return []; // A preview leaves them for the next applying scan.
     const fresh = this.takeInstantResumes ? (await this.takeInstantResumes()) || [] : [];
     const queued = [...new Set([...(this.state.instant_retry || []), ...fresh])];
     delete this.state.instant_retry;
@@ -386,20 +434,17 @@ export class ReviewWatcher {
       if (turn !== null && digest(turn.prompt, turn.reply) !== known) started.push(session);
     }
     const owners = reviews[workspace];
-    delete reviews[workspace];
     if (!started.length) {
       // Orca showed "working" but no new turn exists: put the card back.
-      if (this.apply) {
-        await this.orca.setStatus(workspace, 'in-review');
-        await this.recordEvent('board_changed', workspace, worktree, owners, {
-          decision: 'instant_resume_unconfirmed', from_status: 'in-progress', to_status: 'in-review',
-        });
-      }
-      reviews[workspace] = owners;
+      await this.orca.setStatus(workspace, 'in-review');
+      await this.recordEvent('board_changed', workspace, worktree, owners, {
+        decision: 'instant_resume_unconfirmed', from_status: 'in-progress', to_status: 'in-review',
+      });
       await this.save();
       this.emit('instant_reverted', 'instant_resume_unconfirmed');
       return 'instant_reverted';
     }
+    delete reviews[workspace];
     // As in resume(): chats that started again answered their own review.
     const waitingOnUser = owners.filter((session) => !started.includes(session));
     const held = (this.state.held ??= {});
@@ -465,7 +510,7 @@ export class ReviewWatcher {
       worktree = {};
     }
     if (!inReview(worktree)) {
-      delete reviews[workspace];
+      if (!this.awaitingAdoption(workspace)) delete reviews[workspace];
       return null;
     }
     if (!snapshot.some((agent) => agent.worktreeId === workspace && agent.hostId === 'local'
@@ -489,7 +534,7 @@ export class ReviewWatcher {
       agent.state === 'done' && (seen[agent.orcaSessionId] || {}).token !== turnToken(agent)
     ))) return null;
     if (!inReview(await this.orca.worktree(workspace))) {
-      delete reviews[workspace];
+      if (!this.awaitingAdoption(workspace)) delete reviews[workspace];
       return null;
     }
     if (this.apply) {
@@ -525,8 +570,11 @@ export class ReviewWatcher {
       return null;
     }
     const mine = (await this.orca.agents(workspace)).filter((agent) => agent.hostId === 'local');
-    const outstanding = mine.filter((agent) => held[workspace].includes(agent.orcaSessionId) && agent.state === 'done'
-      && (seen[agent.orcaSessionId] || {}).token === turnToken(agent)).map((agent) => agent.orcaSessionId).sort();
+    const outstanding = [];
+    for (const agent of mine) {
+      if (held[workspace].includes(agent.orcaSessionId) && await this.stillOwed(agent)) outstanding.push(agent.orcaSessionId);
+    }
+    outstanding.sort();
     if (!outstanding.length) {
       delete held[workspace];
       return null;
@@ -549,7 +597,7 @@ export class ReviewWatcher {
       await this.recordEvent('board_changed', workspace, latest, outstanding, {
         decision: 'review_outstanding', from_status: 'in-progress', to_status: 'in-review',
       });
-      reviews[workspace] = outstanding;
+      reviews[workspace] = sortedArray([...(reviews[workspace] || []), ...outstanding]);
     }
     delete held[workspace];
     await this.save();
@@ -578,6 +626,17 @@ export class ReviewWatcher {
     return result;
   }
 
+  // Reads the card's chats afresh: one may have started since this scan began.
+  async anotherChatWorking(workspace, session) {
+    const agents = (await this.orca.agents(workspace)).filter((agent) => agent.hostId === 'local' && agent.orcaSessionId);
+    if (agents.some((agent) => WAITING.has(agent.state))) return false;
+    for (const agent of agents) {
+      if (agent.orcaSessionId !== session && agent.state === 'working'
+          && transcriptWorking(await this.orca.history(agent.orcaSessionId))) return true;
+    }
+    return false;
+  }
+
   async inspect(agent, workspace, session, previous, token, startedAt, { recheck = false, scopedRecheck = false } = {}) {
     const seen = this.state.agents;
     const state = agent.state;
@@ -600,7 +659,7 @@ export class ReviewWatcher {
     const alreadyReviewing = inReview(worktree) && workspace in reviews;
     if (recheck && !((worktree.workspaceStatus === 'in-progress' && eligible(worktree))
         || (scopedRecheck && alreadyReviewing))) return 'outside_recheck';
-    if (!alreadyReviewing) delete reviews[workspace];
+    if (!alreadyReviewing && !this.awaitingAdoption(workspace)) delete reviews[workspace];
     const active = previous.active ?? null;
     let history = null;
     const status = worktree.workspaceStatus;
@@ -628,7 +687,8 @@ export class ReviewWatcher {
     }
 
     const pending = !recheck && previous.token === token ? (previous.pending ?? null) : null;
-    if (pending && previous.board_status !== worktree.workspaceStatus) {
+    // Work on the card moves it to In Progress; the saved decision then still needs its review.
+    if (pending && previous.board_status !== worktree.workspaceStatus && !(status === 'in-progress' && eligible(worktree))) {
       seen[session] = record;
       return 'superseded';
     }
@@ -644,6 +704,7 @@ export class ReviewWatcher {
       const turn = latestTurn(history, preview, { paneDone });
       if (turn === null) {
         if (working) {
+          if (!alreadyReviewing && transcriptWorking(history)) this.dropReview(workspace, session);
           if (premarked) record.active = active;
           else if (transcriptWorking(history)) record.active = { prompt: activePromptKey(history) };
           seen[session] = record;
@@ -669,6 +730,11 @@ export class ReviewWatcher {
         if (previous.close_pending) record.close_pending = true;
         seen[session] = record;
         return 'same_turn';
+      }
+      // A new turn answers this chat's own review, even one kept for an instant move.
+      if (!alreadyReviewing && fingerprint !== previous.turn) {
+        this.dropReview(workspace, session);
+        this.dropReview(workspace, session, this.state.held);
       }
       record.turn = fingerprint;
       replySource = history.state === 'done' ? (history.source || 'transcript') : 'done_pane';
@@ -718,11 +784,28 @@ export class ReviewWatcher {
     let canUpdate = alreadyReviewing ? inReview(latest) : eligible(latest);
     if (premarked) canUpdate = !latest.isArchived && latest.workspaceStatus === 'completed';
     if (!canUpdate || latest.workspaceStatus !== worktree.workspaceStatus) {
-      seen[session] = record;
+      // After an instant move the reply still needs its review, so the next scan reads it again.
+      const movedInstantly = latest.workspaceStatus === 'in-progress' && !latest.isArchived
+        && this.instantMoveFrom(workspace) === worktree.workspaceStatus;
+      seen[session] = movedInstantly ? { turn: previous.turn ?? null } : record;
       await this.recordEvent('superseded', workspace, latest, [session], {
         decision, cause: 'board_changed', snapshot: token,
       });
       return 'superseded';
+    }
+    if (state === 'done' && !alreadyReviewing && latest.workspaceStatus === 'in-progress'
+        && await this.anotherChatWorking(workspace, session)) {
+      // Hold the review; restoreHeld() moves the card once the other chat stops.
+      seen[session] = record;
+      if (this.apply) {
+        const held = (this.state.held ??= {});
+        held[workspace] = sortedArray([session, ...(held[workspace] || [])]);
+        await this.recordEvent('review_held', workspace, latest, [session], { decision, snapshot: token });
+      }
+      await this.save();
+      const result = this.apply ? 'held' : 'would_hold';
+      this.emit(result, decision);
+      return result;
     }
     if (this.apply) {
       if (!alreadyReviewing) {
@@ -746,6 +829,123 @@ export class ReviewWatcher {
   }
 }
 
+// --- Instant moves: a turn just started, so move the card now instead of on the next check ---
+
+const DIRECT = new Set(['todo', 'completed']);
+
+export class InstantMoves {
+  // ownsReview(workspace): true when the watcher put this card in review.
+  // path: where unfinished moves are kept, so a restart does not forget them. Only this class
+  // writes that file, so it cannot collide with a check saving state.json.
+  constructor({ orca, ownsReview, path = null, log = () => {} }) {
+    this.path = path;
+    this.loading = null;
+    this.writing = Promise.resolve();
+    this.orca = orca;
+    this.ownsReview = ownsReview;
+    this.log = log;
+    // workspace: { from, ended, taken }; ended once the board write is over, taken once a check has it
+    this.moves = new Map();
+  }
+
+  // Reads the moves an earlier run left behind, once.
+  load() {
+    this.loading ??= (async () => {
+      if (!this.path) return;
+      let saved = null;
+      try {
+        saved = JSON.parse(await readFile(this.path, 'utf8'));
+      } catch (error) {
+        if (error.code !== 'ENOENT') this.log(`instant_moves_unreadable ${error.name}`);
+      }
+      for (const [workspace, from] of Object.entries(saved || {})) {
+        if (from === 'in-review' || DIRECT.has(from)) this.moves.set(workspace, { from, ended: true });
+      }
+    })();
+    return this.loading;
+  }
+
+  // One write at a time, each with the moves as they are when it starts.
+  store() {
+    if (!this.path) return Promise.resolve();
+    const write = async () => {
+      const temporary = `${this.path}.tmp`;
+      await writeFile(temporary, JSON.stringify(Object.fromEntries([...this.moves].map(([id, move]) => [id, move.from]))), 'utf8');
+      await rename(temporary, this.path);
+    };
+    const result = this.writing.then(write);
+    this.writing = result.catch(() => {});
+    return result;
+  }
+
+  // Hands the finished moves to a check and returns the review cards among them. A move still
+  // being written stays for the next check.
+  take() {
+    const ended = [...this.moves].filter(([, move]) => move.ended && !move.taken);
+    for (const [, move] of ended) move.taken = true;
+    return ended.filter(([, move]) => move.from === 'in-review').map(([workspace]) => workspace);
+  }
+
+  // After the check: forget what it took if it saved its results, else offer it again.
+  async settle(saved) {
+    const taken = [...this.moves].filter(([, move]) => move.taken);
+    if (!taken.length) return;
+    for (const [workspace, move] of taken) {
+      if (saved) this.moves.delete(workspace);
+      else move.taken = false;
+    }
+    if (saved) await this.store().catch((error) => this.log(`instant_moves_unsaved ${error?.message || error}`));
+  }
+
+  from(workspace) {
+    const move = this.moves.get(workspace);
+    return move && !move.taken ? move.from : null;
+  }
+
+  // A /compact is not a new turn. The transcript can lag behind the event, so a review card
+  // moves unless a /compact is all that shows: the next check puts it back if no turn started.
+  // Nothing puts a To Do or Done card back, so those move only when the transcript shows work;
+  // otherwise the next check decides.
+  async turnStarted(workspace, from) {
+    const working = (await this.orca.agents(workspace)).filter((agent) => agent.hostId === 'local'
+      && agent.orcaSessionId && agent.state === 'working');
+    for (const agent of working) {
+      const history = await this.orca.history(agent.orcaSessionId);
+      if (from === 'in-review' ? compactionStart(history.entries || []) === -1 : transcriptWorking(history)) return true;
+    }
+    return from === 'in-review' && !working.length;
+  }
+
+  async move(workspace) {
+    await this.load();
+    const movable = (card) => card && !card.isArchived
+      && (card.workspaceStatus === 'in-review' || DIRECT.has(card.workspaceStatus));
+    const before = await this.orca.worktree(workspace).catch(() => null);
+    if (!movable(before) || !(await this.turnStarted(workspace, before.workspaceStatus))) return;
+    // Read the card again: a check or the user may have moved it meanwhile.
+    const card = await this.orca.worktree(workspace).catch(() => null);
+    if (!movable(card) || card.workspaceStatus !== before.workspaceStatus) return;
+    const from = card.workspaceStatus;
+    if (from === 'in-review' && !(await this.ownsReview(workspace))) return;
+    const move = { from, ended: false };
+    this.moves.set(workspace, move);
+    try {
+      await this.store();
+    } catch (error) {
+      // Unrecorded, a restart could lose the review: leave the card to the next check.
+      if (this.moves.get(workspace) === move) this.moves.delete(workspace);
+      throw error;
+    }
+    try {
+      await this.orca.setStatus(workspace, 'in-progress');
+    } finally {
+      // A failed write may still have landed; the next check reads the card to find out.
+      this.moves.set(workspace, { from, ended: true });
+    }
+    this.log(`direct_move from=${from} workspace=${workspace}`);
+  }
+}
+
 // --- One scan with state.json loaded and saved, as main() did ---
 
 const NOTABLE = ['promoted', 'resumed', 'restored', 'reopened', 'started', 'completed', 'errors', 'seeded',
@@ -756,7 +956,7 @@ const NOTABLE = ['promoted', 'resumed', 'restored', 'reopened', 'started', 'comp
 // (Python built LocalBackoff(state, save) only for an applying, non-recheck scan). A classifier
 // made by a factory is closed after the scan.
 export async function runScan({
-  dataDir, orca, classifier, apply = false, recheck = false, workspaces = null, takeInstantResumes = null,
+  dataDir, orca, classifier, apply = false, recheck = false, workspaces = null, instant = null,
   log = () => {}, quiet = true, includeExisting = false, model = null, policy = POLICY,
   stateFile = 'state.json', persist = apply,
 } = {}) {
@@ -797,14 +997,20 @@ export async function runScan({
       emit: (...parts) => log(parts.join(' ')),
       audit: audit.write,
       classifyPremarked: classify.recheckPremarkedDone ? (turn) => classify.recheckPremarkedDone(turn) : undefined,
-      takeInstantResumes,
+      takeInstantResumes: instant && (() => instant.take()),
+      instantMoveFrom: instant && ((workspace) => instant.from(workspace)),
     });
+    await instant?.load();
     const counts = await watcher.scan({ recheck, workspaces: scope });
+    await instant?.settle(true);
     if (!quiet || NOTABLE.some((key) => counts[key])) {
       const ordered = Object.fromEntries(Object.entries(counts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
       log(pyJson(ordered));
     }
     return counts;
+  } catch (error) {
+    await instant?.settle(false);
+    throw error;
   } finally {
     if (fromFactory) await classify.close?.();
   }

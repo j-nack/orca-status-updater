@@ -6,7 +6,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Orca } from './orca.mjs'
-import { runScan } from './watch.mjs'
+import { InstantMoves, runScan } from './watch.mjs'
 import { LocalClassifier, LocalBackoff, memoryBytes } from './classifier.mjs'
 import { MODELS, recommendedModel, ensureRuntime, ensureModel, status as installStatus, serverPath, modelPath } from './provision.mjs'
 
@@ -17,14 +17,14 @@ const DATA_DIR = join(homedir(), 'Library/Application Support/Orca Status Update
 const LEGACY_JOB = join(homedir(), 'Library/LaunchAgents/local.orca.needs-review.plist')
 const SCAN_EVERY_MS = 30_000
 const SETTLE_MS = 1500
-const DIRECT = new Set(['todo', 'completed'])
 
 export default function activate(orca) {
   const client = new Orca()
   // No card moves once the plugin is turned off, even from a check that was already running.
   const setStatus = client.setStatus.bind(client)
   client.setStatus = (...args) => (disposed ? Promise.reject(new Error('plugin stopped')) : setStatus(...args))
-  const instantQueue = new Set()
+  const instant = new InstantMoves({ orca: client, ownsReview: watcherOwnsReview,
+    path: join(DATA_DIR, 'instant-moves.json'), log: (line) => log(line) })
   const lastAgentState = new Map()
   let memory = 0
   let download = null      // { file, received, total, controller }
@@ -147,7 +147,7 @@ export default function activate(orca) {
         // Preview keeps its own memory of what it has read, so it logs each new reply once
         // and switching to active starts from a clean state.json.
         stateFile: apply ? 'state.json' : 'preview-state.json', persist: true,
-        takeInstantResumes: () => { const ids = [...instantQueue]; instantQueue.clear(); return ids },
+        instant,
       })
       lastScan = { at: Date.now(), counts, error: null }
       const moved = ['promoted', 'resumed', 'restored', 'reopened', 'started', 'completed', 'instant_reverted', 'errors']
@@ -174,19 +174,6 @@ export default function activate(orca) {
     } catch { return false }
   }
 
-  // A turn just started: move the card to In Progress now instead of on the next check.
-  async function moveDirect(workspaceId) {
-    const card = await client.worktree(workspaceId).catch(() => null)
-    const from = card?.workspaceStatus
-    if (!card || card.isArchived) return
-    if (from === 'in-review') {
-      if (!(await watcherOwnsReview(workspaceId))) return
-      instantQueue.add(workspaceId)
-    } else if (!DIRECT.has(from)) return
-    await client.setStatus(workspaceId, 'in-progress')
-    log(`direct_move from=${from} workspace=${workspaceId}`)
-  }
-
   orca.panels.handle('status.get', () => publish())
   orca.panels.handle('setup.download', () => startDownload())
   orca.panels.handle('setup.cancel', () => { download?.controller.abort(); return publish() })
@@ -204,7 +191,7 @@ export default function activate(orca) {
     if (event.state === before) return
     const s = await currentStatus()
     if (event.state === 'working' && event.workspaceId && s.mode === 'active') {
-      await moveDirect(event.workspaceId).catch((e) => log(`direct_move_error ${e?.message || e}`))
+      await instant.move(event.workspaceId).catch((e) => log(`direct_move_error ${e?.message || e}`))
     }
     schedule(SETTLE_MS)
   })
